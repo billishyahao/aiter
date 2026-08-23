@@ -1500,6 +1500,19 @@ class FmoeTuner(TunerCommon):
             if routing_seed is not None:
                 torch.manual_seed(int(routing_seed))
             score = torch.randn((token, expert), dtype=dtype)
+            # TUNE_MOE_FUSED_SHARED_EXPERTS=N: emulate shared-expert fusion, where
+            # sglang appends N shared experts at the highest ids and puts them in
+            # every token's topk_ids (topk.py: randint(low=num_experts,
+            # high=num_experts + num_fused_shared_experts)). Those experts then take
+            # 100% of the tokens while the routed ones split the rest -- nothing like
+            # the uniform load the default randn score produces. Forcing their score
+            # above every other column makes fused_topk always select them.
+            n_shared = int(os.environ.get("TUNE_MOE_FUSED_SHARED_EXPERTS", "0"))
+            if n_shared > 0:
+                assert n_shared < topk, (
+                    f"TUNE_MOE_FUSED_SHARED_EXPERTS={n_shared} must be < topk={topk}"
+                )
+                score[:, expert - n_shared :] = score.max() + 1.0
         topk_weights, topk_ids = fused_topk(input, score, topk, True)
         if q_type == QuantType.per_1x128:
             a1_qt, a1_scale = aiter.pertoken_quant(
@@ -4931,6 +4944,27 @@ class FmoeTuner(TunerCommon):
                 use_g1u1,
                 doweight_stage1,
             )
+            # TUNE_MOE_LOCK_BLOCK_M=1: restrict the candidate set to the single block_m
+            # the runtime heuristic would pick, turning tuning into a pure kernel-level
+            # search. block_m sizes the moe_sorting padding
+            # (token*topk + expert*block_m - topk), a term independent of token, so at
+            # small token counts it dominates the real work -- at token=128/expert=48,
+            # block_m 32->64 grows the gemm from 2171 to 3707 rows (1.7x). An isolated
+            # single-call microbenchmark under-penalises that (bigger tiles win on MFMA
+            # utilisation and launch overhead), so left free the tuner reliably picks a
+            # block_m larger than the heuristic and loses in-server.
+            # Takes the block_m to lock to, e.g. TUNE_MOE_LOCK_BLOCK_M=32. Note this is
+            # NOT get_block_size_M(): on the flydsl path MOEMetadata.block_m ends up as
+            # the selected kernel's tile_m, which can differ (token=128/expert=48:
+            # get_block_size_M says 64, the runtime heuristic actually runs 32). Read
+            # the value off MOEMetadata.block_m with AITER_BYPASS_TUNE_CONFIG=1.
+            _lock_bm = int(os.environ.get("TUNE_MOE_LOCK_BLOCK_M", "0"))
+            if _lock_bm:
+                blockMs = [_lock_bm]
+                print(f"  [lock_block_m] blockMs={blockMs}")
+            else:
+                blockMs = [16, 32, 64, 128]
+
             _opus_only = os.environ.get("OPUS_ONLY", "0") == "1"
             # TUNE_ONLY: comma-list subset gate to isolate sources, e.g.
             #   TUNE_ONLY=flydsl  -> only gen_flydsl_2stages_task
